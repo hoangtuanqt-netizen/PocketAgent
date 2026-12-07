@@ -7,6 +7,13 @@ import com.pocketagent.app.agent.HttpRequestTool
 import com.pocketagent.app.agent.ReadMemoriesTool
 import com.pocketagent.app.agent.SaveMemoryTool
 import com.pocketagent.app.agent.ToolRegistry
+import com.pocketagent.app.agent.tools.GlobalActionTool
+import com.pocketagent.app.agent.tools.InputTextTool
+import com.pocketagent.app.agent.tools.ListInstalledAppsTool
+import com.pocketagent.app.agent.tools.OpenAppTool
+import com.pocketagent.app.agent.tools.ReadScreenTool
+import com.pocketagent.app.agent.tools.SwipeScreenTool
+import com.pocketagent.app.agent.tools.TapElementTool
 import com.pocketagent.app.data.db.AgentDbHelper
 import com.pocketagent.app.data.prefs.AppSettings
 import com.pocketagent.app.llm.OpenAiCompatClient
@@ -44,6 +51,15 @@ class PocketAgentApp : Application() {
             register(SaveMemoryTool(dbHelper))
             register(ReadMemoriesTool(dbHelper))
             register(HttpRequestTool(httpClient))
+
+            // Phase 2: Phone screen control tools (guarded by Accessibility + Settings toggle)
+            register(ListInstalledAppsTool(this@PocketAgentApp, settings))
+            register(OpenAppTool(this@PocketAgentApp, settings))
+            register(ReadScreenTool(settings))
+            register(TapElementTool(settings))
+            register(InputTextTool(settings))
+            register(SwipeScreenTool(settings))
+            register(GlobalActionTool(settings))
         }
 
         agentEngine = AgentEngine(

@@ -5,4 +5,5 @@
     <string name="notification_channel_desc">Thông báo trạng thái chạy ngầm của PocketAgent</string>
     <string name="notification_title">PocketAgent</string>
     <string name="notification_text_idle">PocketAgent đang trực chiến</string>
+    <string name="accessibility_service_description">Cho phép PocketAgent đọc nội dung giao diện và thực hiện thao tác chạm, nhập chữ, cuộn màn hình theo yêu cầu của bạn.</string>
 </resources>

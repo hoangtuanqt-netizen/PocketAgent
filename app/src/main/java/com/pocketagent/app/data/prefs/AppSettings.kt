@@ -40,7 +40,9 @@ data class SettingsSnapshot(
     val apiKey: String,
     val modelId: String,
     val systemPrompt: String,
-    val backgroundServiceEnabled: Boolean
+    val backgroundServiceEnabled: Boolean,
+    val screenControlEnabled: Boolean,
+    val maxToolRounds: Int
 )
 
 class AppSettings(context: Context) {
@@ -62,7 +64,9 @@ class AppSettings(context: Context) {
             apiKey = prefs.getString(KEY_API_KEY, "").orEmpty(),
             modelId = prefs.getString(KEY_MODEL_ID, preset.defaultModel).orEmpty(),
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT,
-            backgroundServiceEnabled = prefs.getBoolean(KEY_BACKGROUND_SERVICE, false)
+            backgroundServiceEnabled = prefs.getBoolean(KEY_BACKGROUND_SERVICE, false),
+            screenControlEnabled = prefs.getBoolean(KEY_SCREEN_CONTROL, false),
+            maxToolRounds = prefs.getInt(KEY_MAX_TOOL_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS).coerceIn(1, 30)
         )
     }
 
@@ -101,6 +105,17 @@ class AppSettings(context: Context) {
         _state.value = loadSnapshot()
     }
 
+    fun setScreenControlEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SCREEN_CONTROL, enabled).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun setMaxToolRounds(rounds: Int) {
+        val clamped = rounds.coerceIn(1, 30)
+        prefs.edit().putInt(KEY_MAX_TOOL_ROUNDS, clamped).apply()
+        _state.value = loadSnapshot()
+    }
+
     companion object {
         private const val PREFS_NAME = "pocket_agent_settings"
         private const val KEY_PROVIDER_PRESET = "provider_preset"
@@ -109,6 +124,10 @@ class AppSettings(context: Context) {
         private const val KEY_MODEL_ID = "model_id"
         private const val KEY_SYSTEM_PROMPT = "system_prompt"
         private const val KEY_BACKGROUND_SERVICE = "background_service_enabled"
+        private const val KEY_SCREEN_CONTROL = "screen_control_enabled"
+        private const val KEY_MAX_TOOL_ROUNDS = "max_tool_rounds"
+
+        const val DEFAULT_MAX_TOOL_ROUNDS = 15
 
         const val DEFAULT_SYSTEM_PROMPT =
             "Bạn là PocketAgent, một trợ lý AI cá nhân siêu nhẹ chạy trực tiếp trên Android. " +

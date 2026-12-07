@@ -14,6 +14,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -156,8 +158,10 @@ class AgentEngine(
     private suspend fun runReActLoop(sessionId: Long) {
         val toolsJson = toolRegistry.toOpenAiToolsJson()
         val snapshot = settings.current
+        val maxRounds = snapshot.maxToolRounds.coerceIn(1, 30)
 
-        for (round in 1..MAX_TOOL_ROUNDS) {
+        for (round in 1..maxRounds) {
+            currentCoroutineContext().ensureActive()
             val history = dbHelper.getMessagesForSession(sessionId)
             val requestMessages = buildRequestMessages(history)
 
@@ -250,6 +254,7 @@ class AgentEngine(
             }
 
             for (call in assembledCalls) {
+                currentCoroutineContext().ensureActive()
                 _uiState.update {
                     it.copy(activeToolStatus = "Đang chạy tool: ${call.function.name}...")
                 }
@@ -258,9 +263,11 @@ class AgentEngine(
                 val toolOutput = if (tool == null) {
                     """{"ok":false,"error":"Không tìm thấy công cụ '${call.function.name}'"}"""
                 } else {
-                    runCatching {
+                    try {
                         tool.execute(call.function.arguments)
-                    }.getOrElse { err ->
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (err: Exception) {
                         """{"ok":false,"error":"Lỗi khi chạy tool ${call.function.name}: ${err.message}"}"""
                     }
                 }
@@ -283,14 +290,20 @@ class AgentEngine(
         dbHelper.insertMessage(
             sessionId = sessionId,
             role = "assistant",
-            content = "Đã đạt giới hạn $MAX_TOOL_ROUNDS vòng gọi công cụ trong một lượt."
+            content = "Đã đạt giới hạn $maxRounds vòng gọi công cụ trong một lượt."
         )
     }
 
     private fun buildRequestMessages(history: List<ChatMessage>): JsonArray {
-        val basePrompt = settings.current.systemPrompt.trim()
+        val currentSettings = settings.current
+        val basePrompt = currentSettings.systemPrompt.trim()
+        val screenControlGuidance = if (currentSettings.screenControlEnabled) {
+            SCREEN_CONTROL_SYSTEM_GUIDANCE
+        } else {
+            ""
+        }
         val skillsPrompt = skillManager.buildActiveSkillsPrompt()
-        val fullSystemPrompt = (basePrompt + skillsPrompt).trim()
+        val fullSystemPrompt = (basePrompt + screenControlGuidance + skillsPrompt).trim()
 
         return buildJsonArray {
             if (fullSystemPrompt.isNotEmpty()) {
@@ -395,6 +408,13 @@ class AgentEngine(
     }
 
     companion object {
-        private const val MAX_TOOL_ROUNDS = 6
+        private val SCREEN_CONTROL_SYSTEM_GUIDANCE = """
+
+
+            === QUY TẮC ĐIỀU KHIỂN MÀN HÌNH (ACCESSIBILITY) ===
+            1. Luôn gọi `read_screen` để xem danh sách phần tử `[index]` trước khi bấm (`tap_element`) hoặc nhập chữ (`input_text`).
+            2. Sau mỗi lần mở app (`open_app`), bấm nút chuyển trang, hoặc cuộn màn hình (`swipe_screen`), hãy gọi lại `read_screen` để cập nhật giao diện mới nhất.
+            3. Với các thao tác nhạy cảm (chuyển tiền, thanh toán, xóa dữ liệu quan trọng, gửi tin nhắn/email có nội dung rủi ro), BẮT BUỘC dừng lại và hỏi xác nhận rõ ràng của người dùng trước khi bấm.
+        """.trimIndent()
     }
 }
