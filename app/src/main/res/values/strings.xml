@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PocketAgent</string>
+    <string name="notification_channel_name">PocketAgent Trực chiến</string>
+    <string name="notification_channel_desc">Thông báo trạng thái chạy ngầm của PocketAgent</string>
+    <string name="notification_title">PocketAgent</string>
+    <string name="notification_text_idle">PocketAgent đang trực chiến</string>
+</resources>
