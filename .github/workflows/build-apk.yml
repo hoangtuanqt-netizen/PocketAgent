@@ -29,19 +29,53 @@ jobs:
         with:
           gradle-version: 8.11.1
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
-
-      - name: Rename APK
+      - name: Check signing secrets and decode keystore
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          mv app/build/outputs/apk/debug/app-debug.apk "PocketAgent-build-${{ github.run_number }}.apk"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/release.jks"
+            echo "has_keystore=true" >> "$GITHUB_OUTPUT"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_keystore=false" >> "$GITHUB_OUTPUT"
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.signing.outputs.has_keystore == 'true'
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+          KEYSTORE_PATH: ${{ github.workspace }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease --no-daemon
+          mv app/build/outputs/apk/release/app-release.apk "PocketAgent-v1.0.${{ github.run_number }}-release.apk"
+
+      - name: Build Debug APK (fallback when signing secrets are absent)
+        if: steps.signing.outputs.has_keystore != 'true'
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          gradle assembleDebug --no-daemon
+          mv app/build/outputs/apk/debug/app-debug.apk "PocketAgent-v1.0.${{ github.run_number }}-debug.apk"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/release.jks"
 
       - name: Publish APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.1-build-${{ github.run_number }}
-          name: PocketAgent Build #${{ github.run_number }}
+          tag_name: v1.0.${{ github.run_number }}
+          name: PocketAgent v1.0.${{ github.run_number }} (${{ steps.signing.outputs.mode }})
           body: |
-            Bản dựng tự động PocketAgent (Debug APK) từ commit `${{ github.sha }}`.
-            Tải file `.apk` bên dưới để cài đặt trực tiếp trên Android (API 26+).
-          files: PocketAgent-build-${{ github.run_number }}.apk
+            Bản dựng tự động **PocketAgent v1.0.${{ github.run_number }}** (`${{ steps.signing.outputs.mode }}`) từ commit `${{ github.sha }}`.
+            Tải file `.apk` bên dưới để cài đặt hoặc cập nhật đè trực tiếp trên Android (API 26+).
+          files: PocketAgent-v1.0.${{ github.run_number }}-${{ steps.signing.outputs.mode }}.apk

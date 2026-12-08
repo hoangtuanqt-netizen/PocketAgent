@@ -42,8 +42,30 @@ data class SettingsSnapshot(
     val systemPrompt: String,
     val backgroundServiceEnabled: Boolean,
     val screenControlEnabled: Boolean,
-    val maxToolRounds: Int
-)
+    val maxToolRounds: Int,
+    val notifAutoForwardEnabled: Boolean,
+    val notifForwardKeywords: String,
+    val telegramEnabled: Boolean,
+    val telegramBotToken: String,
+    val telegramAllowedChatIds: String,
+    val voiceAutoSpeak: Boolean,
+    val voiceAutoSend: Boolean,
+    val voiceSpeechRate: Float
+) {
+    fun parsedAllowedChatIds(): List<Long> {
+        return telegramAllowedChatIds
+            .split(',', ';', ' ', '\n')
+            .mapNotNull { it.trim().toLongOrNull() }
+            .distinct()
+    }
+
+    fun parsedForwardKeywords(): List<String> {
+        return notifForwardKeywords
+            .split(',', ';', '\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    }
+}
 
 class AppSettings(context: Context) {
 
@@ -66,7 +88,16 @@ class AppSettings(context: Context) {
             systemPrompt = prefs.getString(KEY_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT) ?: DEFAULT_SYSTEM_PROMPT,
             backgroundServiceEnabled = prefs.getBoolean(KEY_BACKGROUND_SERVICE, false),
             screenControlEnabled = prefs.getBoolean(KEY_SCREEN_CONTROL, false),
-            maxToolRounds = prefs.getInt(KEY_MAX_TOOL_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS).coerceIn(1, 30)
+            maxToolRounds = prefs.getInt(KEY_MAX_TOOL_ROUNDS, DEFAULT_MAX_TOOL_ROUNDS).coerceIn(1, 30),
+            notifAutoForwardEnabled = prefs.getBoolean(KEY_NOTIF_AUTO_FORWARD, false),
+            notifForwardKeywords = prefs.getString(KEY_NOTIF_FORWARD_KEYWORDS, DEFAULT_FORWARD_KEYWORDS)
+                ?: DEFAULT_FORWARD_KEYWORDS,
+            telegramEnabled = prefs.getBoolean(KEY_TELEGRAM_ENABLED, false),
+            telegramBotToken = prefs.getString(KEY_TELEGRAM_BOT_TOKEN, "").orEmpty(),
+            telegramAllowedChatIds = prefs.getString(KEY_TELEGRAM_ALLOWED_CHAT_IDS, "").orEmpty(),
+            voiceAutoSpeak = prefs.getBoolean(KEY_VOICE_AUTO_SPEAK, false),
+            voiceAutoSend = prefs.getBoolean(KEY_VOICE_AUTO_SEND, true),
+            voiceSpeechRate = prefs.getFloat(KEY_VOICE_SPEECH_RATE, DEFAULT_SPEECH_RATE).coerceIn(0.7f, 1.8f)
         )
     }
 
@@ -116,6 +147,67 @@ class AppSettings(context: Context) {
         _state.value = loadSnapshot()
     }
 
+    fun setNotifAutoForwardEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NOTIF_AUTO_FORWARD, enabled).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun setNotifForwardKeywords(keywords: String) {
+        prefs.edit().putString(KEY_NOTIF_FORWARD_KEYWORDS, keywords).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun setTelegramEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TELEGRAM_ENABLED, enabled).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun setTelegramBotToken(token: String) {
+        prefs.edit().putString(KEY_TELEGRAM_BOT_TOKEN, token.trim()).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun setTelegramAllowedChatIds(chatIds: String) {
+        prefs.edit().putString(KEY_TELEGRAM_ALLOWED_CHAT_IDS, chatIds).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun addTelegramAllowedChatId(chatId: Long) {
+        val currentIds = current.parsedAllowedChatIds().toMutableList()
+        if (!currentIds.contains(chatId)) {
+            currentIds.add(chatId)
+            setTelegramAllowedChatIds(currentIds.joinToString(", "))
+        }
+    }
+
+    fun getTelegramLastUpdateId(): Long = prefs.getLong(KEY_TELEGRAM_LAST_UPDATE_ID, 0L)
+
+    fun setTelegramLastUpdateId(updateId: Long) {
+        prefs.edit().putLong(KEY_TELEGRAM_LAST_UPDATE_ID, updateId).apply()
+    }
+
+    fun getTelegramSessionId(): Long = prefs.getLong(KEY_TELEGRAM_SESSION_ID, -1L)
+
+    fun setTelegramSessionId(sessionId: Long) {
+        prefs.edit().putLong(KEY_TELEGRAM_SESSION_ID, sessionId).apply()
+    }
+
+    fun setVoiceAutoSpeak(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VOICE_AUTO_SPEAK, enabled).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun setVoiceAutoSend(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_VOICE_AUTO_SEND, enabled).apply()
+        _state.value = loadSnapshot()
+    }
+
+    fun setVoiceSpeechRate(rate: Float) {
+        val clamped = rate.coerceIn(0.7f, 1.8f)
+        prefs.edit().putFloat(KEY_VOICE_SPEECH_RATE, clamped).apply()
+        _state.value = loadSnapshot()
+    }
+
     companion object {
         private const val PREFS_NAME = "pocket_agent_settings"
         private const val KEY_PROVIDER_PRESET = "provider_preset"
@@ -126,8 +218,20 @@ class AppSettings(context: Context) {
         private const val KEY_BACKGROUND_SERVICE = "background_service_enabled"
         private const val KEY_SCREEN_CONTROL = "screen_control_enabled"
         private const val KEY_MAX_TOOL_ROUNDS = "max_tool_rounds"
+        private const val KEY_NOTIF_AUTO_FORWARD = "notif_auto_forward_enabled"
+        private const val KEY_NOTIF_FORWARD_KEYWORDS = "notif_forward_keywords"
+        private const val KEY_TELEGRAM_ENABLED = "telegram_enabled"
+        private const val KEY_TELEGRAM_BOT_TOKEN = "telegram_bot_token"
+        private const val KEY_TELEGRAM_ALLOWED_CHAT_IDS = "telegram_allowed_chat_ids"
+        private const val KEY_TELEGRAM_LAST_UPDATE_ID = "telegram_last_update_id"
+        private const val KEY_TELEGRAM_SESSION_ID = "telegram_session_id"
+        private const val KEY_VOICE_AUTO_SPEAK = "voice_auto_speak"
+        private const val KEY_VOICE_AUTO_SEND = "voice_auto_send"
+        private const val KEY_VOICE_SPEECH_RATE = "voice_speech_rate"
 
         const val DEFAULT_MAX_TOOL_ROUNDS = 15
+        const val DEFAULT_SPEECH_RATE = 1.1f
+        const val DEFAULT_FORWARD_KEYWORDS = "biến động, số dư, ACB, MBBank, chuyển khoản, zalo"
 
         const val DEFAULT_SYSTEM_PROMPT =
             "Bạn là PocketAgent, một trợ lý AI cá nhân siêu nhẹ chạy trực tiếp trên Android. " +

@@ -28,6 +28,42 @@ data class MemoryEntry(
     val updatedAt: Long
 )
 
+data class NotificationRecord(
+    val id: Long,
+    val notifKey: String,
+    val packageName: String,
+    val appName: String,
+    val title: String,
+    val text: String,
+    val canReply: Boolean,
+    val timestamp: Long
+)
+
+data class McpServerRecord(
+    val id: Long,
+    val name: String,
+    val url: String,
+    val transport: String,
+    val authHeader: String?,
+    val enabled: Boolean,
+    val cachedToolsJson: String?,
+    val lastSynced: Long
+)
+
+data class ScheduledTaskRecord(
+    val id: Long,
+    val name: String,
+    val prompt: String,
+    val hour: Int,
+    val minute: Int,
+    val repeatType: String,
+    val intervalHours: Int,
+    val notifyTelegram: Boolean,
+    val enabled: Boolean,
+    val lastRunAt: Long,
+    val lastResult: String?
+)
+
 class AgentDbHelper(context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     DATABASE_NAME,
@@ -80,10 +116,72 @@ class AgentDbHelper(context: Context) : SQLiteOpenHelper(
             )
             """.trimIndent()
         )
+
+        createNotificationsTable(db)
+        createMcpAndSchedulerTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Reserved for future schema migrations
+        if (oldVersion < 2) {
+            createNotificationsTable(db)
+        }
+        if (oldVersion < 3) {
+            createMcpAndSchedulerTables(db)
+        }
+    }
+
+    private fun createMcpAndSchedulerTables(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                transport TEXT NOT NULL,
+                auth_header TEXT,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                cached_tools_json TEXT,
+                last_synced INTEGER DEFAULT 0
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS scheduled_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                hour INTEGER NOT NULL,
+                minute INTEGER NOT NULL,
+                repeat_type TEXT NOT NULL,
+                interval_hours INTEGER DEFAULT 24,
+                notify_telegram INTEGER NOT NULL DEFAULT 1,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at INTEGER DEFAULT 0,
+                last_result TEXT
+            )
+            """.trimIndent()
+        )
+    }
+
+    private fun createNotificationsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                notif_key TEXT NOT NULL,
+                package_name TEXT NOT NULL,
+                app_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                text TEXT NOT NULL,
+                can_reply INTEGER NOT NULL DEFAULT 0,
+                timestamp INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_notifications_timestamp ON notifications(timestamp DESC, id DESC)"
+        )
     }
 
     @Synchronized
@@ -247,8 +345,394 @@ class AgentDbHelper(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("memories", "key = ?", arrayOf(key))
     }
 
+    @Synchronized
+    fun insertNotification(
+        notifKey: String,
+        packageName: String,
+        appName: String,
+        title: String,
+        text: String,
+        canReply: Boolean,
+        timestamp: Long = System.currentTimeMillis()
+    ): NotificationRecord {
+        val values = ContentValues().apply {
+            put("notif_key", notifKey)
+            put("package_name", packageName)
+            put("app_name", appName)
+            put("title", title)
+            put("text", text)
+            put("can_reply", if (canReply) 1 else 0)
+            put("timestamp", timestamp)
+        }
+        val id = writableDatabase.insert("notifications", null, values)
+        pruneNotifications(MAX_NOTIFICATIONS)
+        return NotificationRecord(
+            id = id,
+            notifKey = notifKey,
+            packageName = packageName,
+            appName = appName,
+            title = title,
+            text = text,
+            canReply = canReply,
+            timestamp = timestamp
+        )
+    }
+
+    @Synchronized
+    fun getRecentNotifications(limit: Int = 10, query: String? = null): List<NotificationRecord> {
+        val safeLimit = limit.coerceIn(1, 50)
+        val result = mutableListOf<NotificationRecord>()
+        val trimmedQuery = query?.trim().orEmpty()
+
+        val cursor = if (trimmedQuery.isEmpty()) {
+            readableDatabase.rawQuery(
+                """
+                SELECT id, notif_key, package_name, app_name, title, text, can_reply, timestamp
+                FROM notifications
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(safeLimit.toString())
+            )
+        } else {
+            val like = "%$trimmedQuery%"
+            readableDatabase.rawQuery(
+                """
+                SELECT id, notif_key, package_name, app_name, title, text, can_reply, timestamp
+                FROM notifications
+                WHERE app_name LIKE ? OR package_name LIKE ? OR title LIKE ? OR text LIKE ?
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf(like, like, like, like, safeLimit.toString())
+            )
+        }
+
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                result.add(
+                    NotificationRecord(
+                        id = c.getLong(0),
+                        notifKey = c.getString(1),
+                        packageName = c.getString(2),
+                        appName = c.getString(3),
+                        title = c.getString(4),
+                        text = c.getString(5),
+                        canReply = c.getInt(6) == 1,
+                        timestamp = c.getLong(7)
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    fun getNotificationById(id: Long): NotificationRecord? {
+        readableDatabase.rawQuery(
+            """
+            SELECT id, notif_key, package_name, app_name, title, text, can_reply, timestamp
+            FROM notifications
+            WHERE id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(id.toString())
+        ).use { c ->
+            if (c.moveToFirst()) {
+                return NotificationRecord(
+                    id = c.getLong(0),
+                    notifKey = c.getString(1),
+                    packageName = c.getString(2),
+                    appName = c.getString(3),
+                    title = c.getString(4),
+                    text = c.getString(5),
+                    canReply = c.getInt(6) == 1,
+                    timestamp = c.getLong(7)
+                )
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    private fun pruneNotifications(maxRows: Int) {
+        writableDatabase.execSQL(
+            """
+            DELETE FROM notifications
+            WHERE id NOT IN (
+                SELECT id FROM notifications
+                ORDER BY timestamp DESC, id DESC
+                LIMIT ?
+            )
+            """.trimIndent(),
+            arrayOf(maxRows)
+        )
+    }
+
+    // --- MCP Servers CRUD ---
+
+    @Synchronized
+    fun insertMcpServer(
+        name: String,
+        url: String,
+        transport: String,
+        authHeader: String?,
+        enabled: Boolean = true
+    ): McpServerRecord {
+        val values = ContentValues().apply {
+            put("name", name.trim())
+            put("url", url.trim())
+            put("transport", transport.trim())
+            if (!authHeader.isNullOrBlank()) put("auth_header", authHeader.trim()) else putNull("auth_header")
+            put("enabled", if (enabled) 1 else 0)
+            putNull("cached_tools_json")
+            put("last_synced", 0L)
+        }
+        val id = writableDatabase.insert("mcp_servers", null, values)
+        return McpServerRecord(
+            id = id,
+            name = name.trim(),
+            url = url.trim(),
+            transport = transport.trim(),
+            authHeader = authHeader?.trim()?.takeIf { it.isNotEmpty() },
+            enabled = enabled,
+            cachedToolsJson = null,
+            lastSynced = 0L
+        )
+    }
+
+    @Synchronized
+    fun updateMcpServer(
+        id: Long,
+        name: String,
+        url: String,
+        transport: String,
+        authHeader: String?,
+        enabled: Boolean
+    ) {
+        val values = ContentValues().apply {
+            put("name", name.trim())
+            put("url", url.trim())
+            put("transport", transport.trim())
+            if (!authHeader.isNullOrBlank()) put("auth_header", authHeader.trim()) else putNull("auth_header")
+            put("enabled", if (enabled) 1 else 0)
+        }
+        writableDatabase.update("mcp_servers", values, "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun setMcpServerEnabled(id: Long, enabled: Boolean) {
+        val values = ContentValues().apply {
+            put("enabled", if (enabled) 1 else 0)
+        }
+        writableDatabase.update("mcp_servers", values, "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun updateMcpServerCache(id: Long, cachedToolsJson: String, lastSynced: Long = System.currentTimeMillis()) {
+        val values = ContentValues().apply {
+            put("cached_tools_json", cachedToolsJson)
+            put("last_synced", lastSynced)
+        }
+        writableDatabase.update("mcp_servers", values, "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun deleteMcpServer(id: Long) {
+        writableDatabase.delete("mcp_servers", "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun getAllMcpServers(): List<McpServerRecord> {
+        val result = mutableListOf<McpServerRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, name, url, transport, auth_header, enabled, cached_tools_json, last_synced
+            FROM mcp_servers
+            ORDER BY id ASC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                result.add(
+                    McpServerRecord(
+                        id = c.getLong(0),
+                        name = c.getString(1),
+                        url = c.getString(2),
+                        transport = c.getString(3),
+                        authHeader = if (c.isNull(4)) null else c.getString(4),
+                        enabled = c.getInt(5) == 1,
+                        cachedToolsJson = if (c.isNull(6)) null else c.getString(6),
+                        lastSynced = c.getLong(7)
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    fun getMcpServerById(id: Long): McpServerRecord? {
+        readableDatabase.rawQuery(
+            """
+            SELECT id, name, url, transport, auth_header, enabled, cached_tools_json, last_synced
+            FROM mcp_servers
+            WHERE id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(id.toString())
+        ).use { c ->
+            if (c.moveToFirst()) {
+                return McpServerRecord(
+                    id = c.getLong(0),
+                    name = c.getString(1),
+                    url = c.getString(2),
+                    transport = c.getString(3),
+                    authHeader = if (c.isNull(4)) null else c.getString(4),
+                    enabled = c.getInt(5) == 1,
+                    cachedToolsJson = if (c.isNull(6)) null else c.getString(6),
+                    lastSynced = c.getLong(7)
+                )
+            }
+        }
+        return null
+    }
+
+    // --- Scheduled Tasks CRUD ---
+
+    @Synchronized
+    fun insertScheduledTask(
+        name: String,
+        prompt: String,
+        hour: Int,
+        minute: Int,
+        repeatType: String,
+        intervalHours: Int = 24,
+        notifyTelegram: Boolean = true,
+        enabled: Boolean = true
+    ): ScheduledTaskRecord {
+        val safeHour = hour.coerceIn(0, 23)
+        val safeMinute = minute.coerceIn(0, 59)
+        val safeInterval = intervalHours.coerceAtLeast(1)
+        val values = ContentValues().apply {
+            put("name", name.trim())
+            put("prompt", prompt.trim())
+            put("hour", safeHour)
+            put("minute", safeMinute)
+            put("repeat_type", repeatType.trim())
+            put("interval_hours", safeInterval)
+            put("notify_telegram", if (notifyTelegram) 1 else 0)
+            put("enabled", if (enabled) 1 else 0)
+            put("last_run_at", 0L)
+            putNull("last_result")
+        }
+        val id = writableDatabase.insert("scheduled_tasks", null, values)
+        return ScheduledTaskRecord(
+            id = id,
+            name = name.trim(),
+            prompt = prompt.trim(),
+            hour = safeHour,
+            minute = safeMinute,
+            repeatType = repeatType.trim(),
+            intervalHours = safeInterval,
+            notifyTelegram = notifyTelegram,
+            enabled = enabled,
+            lastRunAt = 0L,
+            lastResult = null
+        )
+    }
+
+    @Synchronized
+    fun setScheduledTaskEnabled(id: Long, enabled: Boolean) {
+        val values = ContentValues().apply {
+            put("enabled", if (enabled) 1 else 0)
+        }
+        writableDatabase.update("scheduled_tasks", values, "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun updateScheduledTaskRunResult(
+        id: Long,
+        lastRunAt: Long,
+        lastResult: String
+    ) {
+        val values = ContentValues().apply {
+            put("last_run_at", lastRunAt)
+            put("last_result", lastResult.take(2000))
+        }
+        writableDatabase.update("scheduled_tasks", values, "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun deleteScheduledTask(id: Long) {
+        writableDatabase.delete("scheduled_tasks", "id = ?", arrayOf(id.toString()))
+    }
+
+    @Synchronized
+    fun getAllScheduledTasks(): List<ScheduledTaskRecord> {
+        val result = mutableListOf<ScheduledTaskRecord>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, name, prompt, hour, minute, repeat_type, interval_hours, notify_telegram, enabled, last_run_at, last_result
+            FROM scheduled_tasks
+            ORDER BY id ASC
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                result.add(
+                    ScheduledTaskRecord(
+                        id = c.getLong(0),
+                        name = c.getString(1),
+                        prompt = c.getString(2),
+                        hour = c.getInt(3),
+                        minute = c.getInt(4),
+                        repeatType = c.getString(5),
+                        intervalHours = c.getInt(6),
+                        notifyTelegram = c.getInt(7) == 1,
+                        enabled = c.getInt(8) == 1,
+                        lastRunAt = c.getLong(9),
+                        lastResult = if (c.isNull(10)) null else c.getString(10)
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    @Synchronized
+    fun getScheduledTaskById(id: Long): ScheduledTaskRecord? {
+        readableDatabase.rawQuery(
+            """
+            SELECT id, name, prompt, hour, minute, repeat_type, interval_hours, notify_telegram, enabled, last_run_at, last_result
+            FROM scheduled_tasks
+            WHERE id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(id.toString())
+        ).use { c ->
+            if (c.moveToFirst()) {
+                return ScheduledTaskRecord(
+                    id = c.getLong(0),
+                    name = c.getString(1),
+                    prompt = c.getString(2),
+                    hour = c.getInt(3),
+                    minute = c.getInt(4),
+                    repeatType = c.getString(5),
+                    intervalHours = c.getInt(6),
+                    notifyTelegram = c.getInt(7) == 1,
+                    enabled = c.getInt(8) == 1,
+                    lastRunAt = c.getLong(9),
+                    lastResult = if (c.isNull(10)) null else c.getString(10)
+                )
+            }
+        }
+        return null
+    }
+
     companion object {
         private const val DATABASE_NAME = "pocket_agent.db"
-        private const val DATABASE_VERSION = 1
+        private const val DATABASE_VERSION = 3
+        private const val MAX_NOTIFICATIONS = 200
     }
 }

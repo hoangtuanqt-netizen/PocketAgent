@@ -15,18 +15,36 @@ interface AgentTool {
 
 class ToolRegistry {
     private val tools = LinkedHashMap<String, AgentTool>()
+    private var dynamicToolProvider: (() -> List<AgentTool>)? = null
 
     fun register(tool: AgentTool) {
         tools[tool.name] = tool
     }
 
-    fun get(name: String): AgentTool? = tools[name]
+    fun setDynamicToolProvider(provider: () -> List<AgentTool>) {
+        dynamicToolProvider = provider
+    }
 
-    fun listAll(): List<AgentTool> = tools.values.toList()
+    fun get(name: String): AgentTool? {
+        tools[name]?.let { return it }
+        return dynamicToolProvider?.invoke()?.firstOrNull { it.name == name }
+    }
+
+    fun listAll(): List<AgentTool> {
+        val merged = LinkedHashMap<String, AgentTool>(tools)
+        val dynamic = dynamicToolProvider?.invoke().orEmpty()
+        for (tool in dynamic) {
+            if (!merged.containsKey(tool.name)) {
+                merged[tool.name] = tool
+            }
+        }
+        return merged.values.toList()
+    }
 
     fun toOpenAiToolsJson(): JsonArray {
+        val allTools = listAll()
         return buildJsonArray {
-            for (tool in tools.values) {
+            for (tool in allTools) {
                 add(
                     buildJsonObject {
                         put("type", "function")

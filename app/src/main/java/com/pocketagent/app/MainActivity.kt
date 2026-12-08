@@ -68,7 +68,7 @@ class MainActivity : ComponentActivity() {
         val app = application as PocketAgentApp
         requestNotificationPermissionIfNeeded()
 
-        if (app.settings.current.backgroundServiceEnabled) {
+        if (app.settings.current.backgroundServiceEnabled || app.settings.current.telegramEnabled) {
             runCatching { AgentForegroundService.start(this) }
         }
 
@@ -78,6 +78,9 @@ class MainActivity : ComponentActivity() {
                     app = app,
                     onToggleBackgroundService = { enabled ->
                         handleBackgroundServiceToggle(app, enabled)
+                    },
+                    onToggleTelegram = { enabled ->
+                        handleTelegramToggle(app, enabled)
                     }
                 )
             }
@@ -115,12 +118,45 @@ class MainActivity : ComponentActivity() {
             runCatching { AgentForegroundService.stop(this) }
         }
     }
+
+    private fun handleTelegramToggle(app: PocketAgentApp, enabled: Boolean) {
+        app.settings.setTelegramEnabled(enabled)
+        if (enabled) {
+            if (!app.settings.current.backgroundServiceEnabled) {
+                app.settings.setBackgroundServiceEnabled(true)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingStartServiceAfterPermission = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+            runCatching {
+                AgentForegroundService.syncTelegram(this)
+            }.onFailure { err ->
+                Toast.makeText(this, "Không thể khởi chạy Telegram Bot: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            app.telegramBridgeManager.stop()
+        }
+    }
+
+    override fun onDestroy() {
+        val app = application as? PocketAgentApp
+        if (isFinishing) {
+            app?.voiceInputManager?.release()
+            app?.voiceOutputManager?.stop()
+        }
+        super.onDestroy()
+    }
 }
 
 @Composable
 private fun PocketAgentRoot(
     app: PocketAgentApp,
-    onToggleBackgroundService: (Boolean) -> Unit
+    onToggleBackgroundService: (Boolean) -> Unit,
+    onToggleTelegram: (Boolean) -> Unit
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
@@ -156,6 +192,9 @@ private fun PocketAgentRoot(
             when (selectedTab) {
                 0 -> ChatScreen(
                     agentEngine = app.agentEngine,
+                    settings = app.settings,
+                    voiceInputManager = app.voiceInputManager,
+                    voiceOutputManager = app.voiceOutputManager,
                     onSendMessage = { text -> app.dispatchUserMessage(text) }
                 )
 
@@ -163,7 +202,13 @@ private fun PocketAgentRoot(
 
                 2 -> SettingsScreen(
                     settings = app.settings,
-                    onToggleBackgroundService = onToggleBackgroundService
+                    telegramBotClient = app.telegramBotClient,
+                    telegramBridgeManager = app.telegramBridgeManager,
+                    mcpManager = app.mcpManager,
+                    taskScheduler = app.taskScheduler,
+                    voiceOutputManager = app.voiceOutputManager,
+                    onToggleBackgroundService = onToggleBackgroundService,
+                    onToggleTelegram = onToggleTelegram
                 )
             }
         }

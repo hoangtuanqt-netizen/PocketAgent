@@ -39,6 +39,12 @@ data class AgentUiState(
     val errorMessage: String? = null
 )
 
+data class AgentTurnResult(
+    val replyText: String = "",
+    val toolsExecuted: List<String> = emptyList(),
+    val errorMessage: String? = null
+)
+
 class AgentEngine(
     private val dbHelper: AgentDbHelper,
     private val settings: AppSettings,
@@ -91,6 +97,32 @@ class AgentEngine(
         activeJob?.cancel()
     }
 
+    suspend fun runPromptOnSession(sessionId: Long, rawText: String): AgentTurnResult =
+        withContext(Dispatchers.IO) {
+            val text = rawText.trim()
+            if (text.isEmpty()) {
+                return@withContext AgentTurnResult(errorMessage = "Tin nhắn trống.")
+            }
+            if (_uiState.value.isRunning) {
+                return@withContext AgentTurnResult(
+                    errorMessage = "PocketAgent đang bận xử lý tác vụ khác. Gửi /stop để hủy nếu cần."
+                )
+            }
+
+            var result = AgentTurnResult()
+            val runJob = engineScope.launch(Dispatchers.IO) {
+                result = executeTurnInternal(sessionId = sessionId, text = text)
+            }
+            activeJob = runJob
+            try {
+                runJob.join()
+            } catch (e: CancellationException) {
+                runJob.cancel()
+                throw e
+            }
+            result
+        }
+
     fun sendUserMessage(rawText: String, externalScope: CoroutineScope? = null) {
         val text = rawText.trim()
         if (text.isEmpty() || _uiState.value.isRunning) return
@@ -98,67 +130,78 @@ class AgentEngine(
         val targetScope = externalScope ?: engineScope
         activeJob = targetScope.launch(Dispatchers.IO) {
             val sessionId = ensureActiveSessionId()
-            val existingMessages = dbHelper.getMessagesForSession(sessionId)
-            if (existingMessages.none { it.role == "user" }) {
-                val autoTitle = text.replace("\n", " ").take(40).ifBlank { "Cuộc trò chuyện mới" }
-                dbHelper.updateSessionTitle(sessionId, autoTitle)
-            }
-
-            dbHelper.insertMessage(
-                sessionId = sessionId,
-                role = "user",
-                content = text
-            )
-
-            _uiState.update {
-                it.copy(
-                    currentSessionId = sessionId,
-                    sessions = dbHelper.getAllSessions(),
-                    messages = dbHelper.getMessagesForSession(sessionId),
-                    isRunning = true,
-                    streamingText = "",
-                    activeToolStatus = null,
-                    errorMessage = null
-                )
-            }
-
-            try {
-                runReActLoop(sessionId)
-            } catch (e: CancellationException) {
-                val partial = _uiState.value.streamingText.trim()
-                if (partial.isNotEmpty()) {
-                    dbHelper.insertMessage(
-                        sessionId = sessionId,
-                        role = "assistant",
-                        content = "$partial\n\n_(Đã dừng)_"
-                    )
-                }
-                throw e
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(errorMessage = e.message ?: "Đã xảy ra lỗi không xác định.")
-                }
-            } finally {
-                val refreshedSessions = dbHelper.getAllSessions()
-                val refreshedMessages = dbHelper.getMessagesForSession(sessionId)
-                _uiState.update {
-                    it.copy(
-                        sessions = refreshedSessions,
-                        messages = refreshedMessages,
-                        isRunning = false,
-                        streamingText = "",
-                        activeToolStatus = null
-                    )
-                }
-                activeJob = null
-            }
+            executeTurnInternal(sessionId = sessionId, text = text)
         }
     }
 
-    private suspend fun runReActLoop(sessionId: Long) {
+    private suspend fun executeTurnInternal(sessionId: Long, text: String): AgentTurnResult {
+        val existingMessages = dbHelper.getMessagesForSession(sessionId)
+        if (existingMessages.none { it.role == "user" }) {
+            val autoTitle = text.replace("\n", " ").take(40).ifBlank { "Cuộc trò chuyện mới" }
+            val currentSession = dbHelper.getAllSessions().firstOrNull { it.id == sessionId }
+            if (currentSession == null || currentSession.title == "Cuộc trò chuyện mới") {
+                dbHelper.updateSessionTitle(sessionId, autoTitle)
+            }
+        }
+
+        dbHelper.insertMessage(
+            sessionId = sessionId,
+            role = "user",
+            content = text
+        )
+
+        val displaySessionId = _uiState.value.currentSessionId.takeIf { it > 0L } ?: sessionId
+        _uiState.update {
+            it.copy(
+                currentSessionId = displaySessionId,
+                sessions = dbHelper.getAllSessions(),
+                messages = dbHelper.getMessagesForSession(displaySessionId),
+                isRunning = true,
+                streamingText = "",
+                activeToolStatus = null,
+                errorMessage = null
+            )
+        }
+
+        return try {
+            runReActLoop(sessionId)
+        } catch (e: CancellationException) {
+            val partial = _uiState.value.streamingText.trim()
+            if (partial.isNotEmpty()) {
+                dbHelper.insertMessage(
+                    sessionId = sessionId,
+                    role = "assistant",
+                    content = "$partial\n\n_(Đã dừng)_"
+                )
+            }
+            throw e
+        } catch (e: Exception) {
+            val msg = e.message ?: "Đã xảy ra lỗi không xác định."
+            _uiState.update { it.copy(errorMessage = msg) }
+            AgentTurnResult(errorMessage = msg)
+        } finally {
+            val activeDisplayId = _uiState.value.currentSessionId.takeIf { it > 0L } ?: sessionId
+            val refreshedSessions = dbHelper.getAllSessions()
+            val refreshedMessages = dbHelper.getMessagesForSession(activeDisplayId)
+            _uiState.update {
+                it.copy(
+                    sessions = refreshedSessions,
+                    messages = refreshedMessages,
+                    isRunning = false,
+                    streamingText = "",
+                    activeToolStatus = null
+                )
+            }
+            activeJob = null
+        }
+    }
+
+    private suspend fun runReActLoop(sessionId: Long): AgentTurnResult {
         val toolsJson = toolRegistry.toOpenAiToolsJson()
         val snapshot = settings.current
         val maxRounds = snapshot.maxToolRounds.coerceIn(1, 30)
+        val executedTools = mutableListOf<String>()
+        val isDisplayedSession = { _uiState.value.currentSessionId == sessionId }
 
         for (round in 1..maxRounds) {
             currentCoroutineContext().ensureActive()
@@ -180,7 +223,9 @@ class AgentEngine(
                 when (event) {
                     is StreamEvent.TextDelta -> {
                         contentBuilder.append(event.text)
-                        _uiState.update { it.copy(streamingText = contentBuilder.toString()) }
+                        if (isDisplayedSession()) {
+                            _uiState.update { it.copy(streamingText = contentBuilder.toString()) }
+                        }
                     }
 
                     is StreamEvent.ToolCallChunk -> {
@@ -200,7 +245,7 @@ class AgentEngine(
 
             if (streamError != null) {
                 _uiState.update { it.copy(errorMessage = streamError) }
-                return
+                return AgentTurnResult(toolsExecuted = executedTools, errorMessage = streamError)
             }
 
             val assembledCalls = pendingCalls.entries
@@ -231,7 +276,10 @@ class AgentEngine(
                         content = assistantText
                     )
                 }
-                return
+                return AgentTurnResult(
+                    replyText = assistantText,
+                    toolsExecuted = executedTools
+                )
             }
 
             val serializedCalls = llmClient.json.encodeToString(
@@ -246,15 +294,18 @@ class AgentEngine(
                 toolCallsJson = serializedCalls
             )
 
-            _uiState.update {
-                it.copy(
-                    messages = dbHelper.getMessagesForSession(sessionId),
-                    streamingText = ""
-                )
+            if (isDisplayedSession()) {
+                _uiState.update {
+                    it.copy(
+                        messages = dbHelper.getMessagesForSession(sessionId),
+                        streamingText = ""
+                    )
+                }
             }
 
             for (call in assembledCalls) {
                 currentCoroutineContext().ensureActive()
+                executedTools.add(call.function.name)
                 _uiState.update {
                     it.copy(activeToolStatus = "Đang chạy tool: ${call.function.name}...")
                 }
@@ -279,19 +330,23 @@ class AgentEngine(
                     toolCallId = call.id
                 )
 
-                _uiState.update {
-                    it.copy(messages = dbHelper.getMessagesForSession(sessionId))
+                if (isDisplayedSession()) {
+                    _uiState.update {
+                        it.copy(messages = dbHelper.getMessagesForSession(sessionId))
+                    }
                 }
             }
 
             _uiState.update { it.copy(activeToolStatus = "Đang tổng hợp kết quả...") }
         }
 
+        val limitMsg = "Đã đạt giới hạn $maxRounds vòng gọi công cụ trong một lượt."
         dbHelper.insertMessage(
             sessionId = sessionId,
             role = "assistant",
-            content = "Đã đạt giới hạn $maxRounds vòng gọi công cụ trong một lượt."
+            content = limitMsg
         )
+        return AgentTurnResult(replyText = limitMsg, toolsExecuted = executedTools)
     }
 
     private fun buildRequestMessages(history: List<ChatMessage>): JsonArray {

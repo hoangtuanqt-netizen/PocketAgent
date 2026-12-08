@@ -1,5 +1,10 @@
 package com.pocketagent.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -51,6 +56,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,23 +64,83 @@ import androidx.compose.ui.unit.dp
 import com.pocketagent.app.agent.AgentEngine
 import com.pocketagent.app.data.db.ChatMessage
 import com.pocketagent.app.data.db.ChatSession
+import com.pocketagent.app.data.prefs.AppSettings
+import com.pocketagent.app.voice.VoiceInputManager
+import com.pocketagent.app.voice.VoiceOutputManager
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(
     agentEngine: AgentEngine,
+    settings: AppSettings,
+    voiceInputManager: VoiceInputManager,
+    voiceOutputManager: VoiceOutputManager,
     onSendMessage: (String) -> Unit
 ) {
+    val context = LocalContext.current
     val state by agentEngine.uiState.collectAsState()
+    val settingsState by settings.state.collectAsState()
+    val isListening by voiceInputManager.isListening.collectAsState()
+    val partialSpeech by voiceInputManager.partialText.collectAsState()
+    val voiceError by voiceInputManager.errorMessage.collectAsState()
+    val isSpeaking by voiceOutputManager.isSpeaking.collectAsState()
+
     var inputText by rememberSaveable { mutableStateOf("") }
     var showSessionDialog by remember { mutableStateOf(false) }
+    var triggeredByVoice by remember { mutableStateOf(false) }
+    var wasRunning by remember { mutableStateOf(false) }
+    var lastSpokenMessageId by remember { mutableStateOf(-1L) }
     val listState = rememberLazyListState()
+
+    fun beginVoiceRecognition() {
+        voiceOutputManager.stop()
+        voiceInputManager.startListening { spokenText ->
+            if (settings.current.voiceAutoSend) {
+                triggeredByVoice = true
+                onSendMessage(spokenText)
+            } else {
+                inputText = if (inputText.isBlank()) spokenText else "$inputText $spokenText"
+            }
+        }
+    }
+
+    val recordAudioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            beginVoiceRecognition()
+        } else {
+            Toast.makeText(
+                context,
+                "Cần cấp quyền Micro để ra lệnh bằng giọng nói.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     val currentSession = state.sessions.firstOrNull { it.id == state.currentSessionId }
     val visibleMessages = remember(state.messages) {
         state.messages.filter { msg ->
             msg.role == "user" || msg.role == "tool" || (msg.role == "assistant" && msg.content.isNotBlank())
         }
+    }
+
+    LaunchedEffect(state.isRunning, state.messages.lastOrNull()?.id) {
+        if (wasRunning && !state.isRunning) {
+            val latestAssistant = state.messages.lastOrNull {
+                it.role == "assistant" && it.content.isNotBlank()
+            }
+            if (latestAssistant != null && latestAssistant.id != lastSpokenMessageId) {
+                if (settingsState.voiceAutoSpeak || triggeredByVoice) {
+                    lastSpokenMessageId = latestAssistant.id
+                    triggeredByVoice = false
+                    voiceOutputManager.speak(latestAssistant.content, flush = true)
+                }
+            } else {
+                triggeredByVoice = false
+            }
+        }
+        wasRunning = state.isRunning
     }
 
     LaunchedEffect(visibleMessages.size, state.streamingText.length, state.activeToolStatus) {
@@ -109,6 +175,24 @@ fun ChatScreen(
                 }
             },
             actions = {
+                TextButton(
+                    onClick = {
+                        if (isSpeaking) {
+                            voiceOutputManager.stop()
+                        } else {
+                            val latest = state.messages.lastOrNull {
+                                it.role == "assistant" && it.content.isNotBlank()
+                            }
+                            if (latest != null) {
+                                voiceOutputManager.speak(latest.content, flush = true)
+                            } else {
+                                Toast.makeText(context, "Chưa có câu trả lời để đọc.", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (isSpeaking) "🔇 Dừng" else "🔊 Đọc")
+                }
                 IconButton(
                     onClick = { showSessionDialog = true },
                     enabled = !state.isRunning
@@ -166,6 +250,39 @@ fun ChatScreen(
             }
         }
 
+        if (!voiceError.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = voiceError.orEmpty(),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { voiceInputManager.clearError() },
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Đóng lỗi giọng nói",
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         if (visibleMessages.isEmpty() && !state.isRunning) {
             Box(
                 modifier = Modifier
@@ -199,12 +316,17 @@ fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(visibleMessages, key = { it.id }) { msg ->
-                    MessageItem(message = msg)
+                    MessageItem(
+                        message = msg,
+                        onSpeakMessage = { text ->
+                            voiceOutputManager.speak(text, flush = true)
+                        }
+                    )
                 }
 
                 if (state.streamingText.isNotBlank()) {
                     item(key = "streaming_bubble") {
-                        AssistantBubble(content = state.streamingText)
+                        AssistantBubble(content = state.streamingText, onSpeak = null)
                     }
                 }
 
@@ -218,6 +340,27 @@ fun ChatScreen(
             }
         }
 
+        if (isListening || partialSpeech.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(
+                    text = if (partialSpeech.isNotBlank()) {
+                        "🎤 $partialSpeech"
+                    } else {
+                        "🎤 Đang nghe tiếng Việt..."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+
         HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
         Row(
@@ -227,6 +370,36 @@ fun ChatScreen(
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.Bottom
         ) {
+            FilledIconButton(
+                onClick = {
+                    if (isListening) {
+                        voiceInputManager.stopListening()
+                    } else {
+                        val granted = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                            PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            beginVoiceRecognition()
+                        } else {
+                            recordAudioLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                    }
+                },
+                enabled = !state.isRunning,
+                colors = if (isListening) {
+                    IconButtonDefaults.filledIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                } else {
+                    IconButtonDefaults.filledIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            ) {
+                Text(if (isListening) "■" else "🎤")
+            }
+            Spacer(modifier = Modifier.width(6.dp))
             OutlinedTextField(
                 value = inputText,
                 onValueChange = { inputText = it },
@@ -235,7 +408,7 @@ fun ChatScreen(
                 maxLines = 4,
                 shape = RoundedCornerShape(14.dp)
             )
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
             if (state.isRunning) {
                 FilledIconButton(
                     onClick = { agentEngine.stopCurrentRun() },
@@ -290,7 +463,10 @@ fun ChatScreen(
 }
 
 @Composable
-private fun MessageItem(message: ChatMessage) {
+private fun MessageItem(
+    message: ChatMessage,
+    onSpeakMessage: (String) -> Unit
+) {
     when (message.role) {
         "user" -> {
             Row(
@@ -341,13 +517,19 @@ private fun MessageItem(message: ChatMessage) {
         }
 
         else -> {
-            AssistantBubble(content = message.content)
+            AssistantBubble(
+                content = message.content,
+                onSpeak = { onSpeakMessage(message.content) }
+            )
         }
     }
 }
 
 @Composable
-private fun AssistantBubble(content: String) {
+private fun AssistantBubble(
+    content: String,
+    onSpeak: (() -> Unit)?
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Start
@@ -357,12 +539,28 @@ private fun AssistantBubble(content: String) {
             shape = RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp),
             modifier = Modifier.widthIn(max = 330.dp)
         ) {
-            Text(
-                text = content,
-                color = MaterialTheme.colorScheme.onSurface,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-            )
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Text(
+                    text = content,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (onSpeak != null && content.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Text(
+                            text = "🔊 Nghe",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clickable(onClick = onSpeak)
+                        )
+                    }
+                }
+            }
         }
     }
 }
